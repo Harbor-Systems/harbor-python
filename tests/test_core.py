@@ -125,3 +125,25 @@ async def test_update_camera_settings_delegates_to_camera_client() -> None:
         {"preference_video_ir_brightness": 40},
         timeout=5,
     )
+
+
+async def test_connection_loss_marks_camera_offline() -> None:
+    """The high-level client forwards connection changes to the camera device."""
+    from harbor.devices.camera import HarborCamera
+
+    harbor = Harbor()
+    config = HarborCameraConfig(
+        serial="TEST123",
+        cert_path="/path/to/cert.pem",
+        key_path="/path/to/key.pem",
+    )
+    camera = HarborCamera(config)
+    harbor.add_device(camera)
+    harbor.add_camera_connection(config)
+    camera.state.values["online"] = True
+
+    callback = harbor._clients["TEST123"].on_connection_change
+    assert callback is not None
+    await callback(False)
+
+    assert camera.state.values["online"] is False

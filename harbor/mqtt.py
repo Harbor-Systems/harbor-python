@@ -1,20 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import math
 import sys
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from aiomqtt import Client, MqttError
+from pydantic import ValidationError
 
 from .config import HarborCameraConfig
 from .data.mqtt_models import (
+    AlertWindow,
     GetCameraSettingsRequest,
     SettingsEvent,
     UpdateCameraSettingsRequest,
+    validate_settings_event,
 )
 from .exceptions import (
     RESOURCE_NOT_FOUND_STATUS,
@@ -37,10 +44,15 @@ TemperatureScale = Literal["F", "C"]
 DEFAULT_CONNECTION_GRACE_PERIOD = 90.0
 DEFAULT_COMMAND_QOS = 2
 DEFAULT_REQUEST_TIMEOUT = 10.0
+#: ``save-moment`` and ``run-sleep-insights`` were observed to answer after
+#: ~26 s and ~16 s on firmware 2.8.0, well past the default timeout.
+LONG_COMMAND_TIMEOUT = 45.0
 GET_SETTINGS_COMMAND = "get-settings"
 UPDATE_SETTINGS_COMMAND = "update-settings"
 PAUSE_STREAM_COMMAND = "pause-stream"
 UNPAUSE_STREAM_COMMAND = "unpause-stream"
+SAVE_MOMENT_COMMAND = "save-moment"
+RUN_SLEEP_INSIGHTS_COMMAND = "run-sleep-insights"
 DEFAULT_INITIAL_COMMANDS = (GET_SETTINGS_COMMAND,)
 
 #: Settings key holding the writable night-mode preference.
@@ -66,8 +78,97 @@ TEMPERATURE_SCALE_PREFERENCE_KEY = "preference_temperature_scale"
 TEMPERATURE_SCALES: tuple[TemperatureScale, ...] = ("F", "C")
 DEFAULT_TEMPERATURE_SCALE: TemperatureScale = "F"
 
+#: Which anomaly-detection profile is in force. Firmware options.
+DetectionProfile = Literal["primary", "care"]
+#: Motion-rule sensitivity. Firmware options.
+MotionSensitivity = Literal["low", "medium", "high"]
+#: Stream resolutions the firmware accepts for ``preference_stream_config``.
+StreamResolution = Literal["2688x1520", "2432x1520", "1920x1080", "1728x1080", "1280x720", "1152x720"]
+
+#: There is deliberately no IR-brightness setter. On firmware 2.8.1 the
+#: ``set-night-mode-ir-brightness`` command was followed ~22 s later by a restart
+#: of the camera application each time it was sent (three of three), which also
+#: drops every live viewer. ``preference_video_ir_brightness`` stays readable
+#: through settings/state.
+
+#: Low-light video brightness. Firmware schema: min -128, max 60, default 30.
+LOW_LIGHT_BRIGHTNESS_PREFERENCE_KEY = "preference_video_brightness_low_light"
+LOW_LIGHT_BRIGHTNESS_RANGE = (-128, 60)
+
+#: Temperature calibration offset. Firmware schema: number, min -60.0, max 60.0.
+TEMPERATURE_CALIBRATION_PREFERENCE_KEY = "preference_temperature_calibration_offset"
+TEMPERATURE_CALIBRATION_RANGE = (-60.0, 60.0)
+
+#: Length of a saved moment in seconds. Firmware schema: min 10, max 60 (the
+#: app only offers 10, 20 and 30).
+MOMENT_LENGTH_PREFERENCE_KEY = "preference_moment_length"
+MOMENT_LENGTH_RANGE = (10, 60)
+
+ANOMALY_CONFIGS_PREFERENCE_KEY = "preference_anomaly_configs"
+ANOMALY_ACTIVE_CONFIG_KEY = "active_config"
+DETECTION_PROFILES: tuple[DetectionProfile, ...] = ("primary", "care")
+MOTION_SENSITIVITIES: tuple[MotionSensitivity, ...] = ("low", "medium", "high")
+MOTION_RULES_KEY = "motion"
+AUDIO_RULES_KEY = "audio"
+MOTION_LEVEL_STRATEGY = "motion_level"
+VOLUME_AND_DURATION_STRATEGY = "volume_and_duration"
+#: Audio strategy with no duration: firmware forbids ``duration_seconds`` on it.
+VOLUME_STRATEGY = "volume"
+SOUND_STRATEGIES = (VOLUME_AND_DURATION_STRATEGY, VOLUME_STRATEGY)
+#: Sound-rule loudness in dBFS (0 is full scale, so levels are negative;
+#: observed -50). The firmware gives no range; this is a sanity bound.
+SOUND_VOLUME_RANGE = (-100, 0)
+#: Sound-rule duration in seconds. The firmware gives no range; sanity bound.
+SOUND_DURATION_RANGE = (1, 60)
+
+SILENCE_ALERTING_UNTIL_PREFERENCE_KEY = "preference_silence_alerting_until"
+#: Furthest ahead :meth:`HarborMQTTClient.silence_alerts_until` may silence.
+MAX_SILENCE_DURATION = timedelta(hours=24)
+#: Device values above this are taken to be epoch milliseconds, not seconds
+#: (1e11 seconds is the year 5138; 1e11 milliseconds is 1973).
+_EPOCH_MS_THRESHOLD = 1e11
+#: Firmware schema: number, min 30, max 1800 (observed 300).
+ALERT_THROTTLE_PREFERENCE_KEY = "preference_anomaly_throttle_duration_seconds"
+ALERT_THROTTLE_RANGE = (30, 1800)
+NO_ALERT_WINDOWS_PREFERENCE_KEY = "preference_no_alert_windows"
+
+STREAM_CONFIG_PREFERENCE_KEY = "preference_stream_config"
+STREAM_RESOLUTIONS: tuple[StreamResolution, ...] = (
+    "2688x1520",
+    "2432x1520",
+    "1920x1080",
+    "1728x1080",
+    "1280x720",
+    "1152x720",
+)
+#: Firmware schema: string, nullable, default null.
+WHIP_ENDPOINT_KEY = "external_whip_endpoint"
+#: ``save-moment`` timestamp format, from the app (``yyyy-MM-dd HH:mm:ss``, UTC).
+MOMENT_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+AI_PREFERENCE_KEY = "preference_ai"
+WAKE_WORDS_KEY = "wake_words"
+
 
 class HarborMQTTClient:
+    """MQTT connection to one Harbor camera, plus typed command helpers.
+
+    Exceptions raised by the setters and command helpers (``set_*``,
+    ``update_settings``, ``silence_alerts_until``, ``save_moment``,
+    ``run_sleep_insights``, ...):
+
+    * :class:`ValueError`: bad input, raised before anything is sent.
+    * :class:`~harbor.exceptions.HarborCommandError`: the camera answered
+      with an error (``error``/``errors`` or a non-``OK`` ``status``);
+      :class:`~harbor.exceptions.HarborUnsupportedCommandError` when the
+      firmware lacks the command.
+    * :class:`TimeoutError`: no reply within ``timeout``.
+    * :class:`ConnectionError`: not connected, or disconnected mid-request.
+
+    A failed settings refresh after a successful write is logged, never
+    raised: the write itself succeeded.
+    """
+
     def __init__(
         self,
         config: HarborCameraConfig,
@@ -424,11 +525,12 @@ class HarborMQTTClient:
         try:
             await self.publish_command(command, payload, qos=qos)
             return await asyncio.wait_for(future, timeout=timeout)
-        except Exception:
-            pending = self._pending_responses.pop(request_seq, None)
-            if pending is not None and not pending.done():
-                pending.cancel()
-            raise
+        finally:
+            # Runs on success, error *and* cancellation, so no entry leaks.
+            if self._pending_responses.get(request_seq) is future:
+                del self._pending_responses[request_seq]
+            if not future.done():
+                future.cancel()
 
     async def get_settings(
         self,
@@ -437,7 +539,13 @@ class HarborMQTTClient:
         triggered_by: str | None = None,
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
     ) -> SettingsEvent:
-        """Request camera settings via the get-settings command."""
+        """Request camera settings via the get-settings command.
+
+        Parsed leniently (:func:`~harbor.data.mqtt_models.validate_settings_event`):
+        a field whose type the firmware changed is dropped with a warning
+        instead of failing the whole read. A reply that cannot be parsed at
+        all raises :class:`HarborCommandError`.
+        """
         seq = _generate_seq()
         response = await self.request_command(
             GET_SETTINGS_COMMAND,
@@ -449,7 +557,10 @@ class HarborMQTTClient:
             seq=seq,
             timeout=timeout,
         )
-        return SettingsEvent.model_validate(response)
+        try:
+            return validate_settings_event(response)
+        except ValidationError as err:
+            raise HarborCommandError(GET_SETTINGS_COMMAND, response) from err
 
     async def set_camera_on(
         self,
@@ -529,6 +640,399 @@ class HarborMQTTClient:
             {CLOCK_DISPLAY_PREFERENCE_KEY: _require_bool("clock_display", clock_display)},
             timeout=timeout,
         )
+
+    async def set_low_light_brightness(
+        self,
+        level: int,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the low-light video brightness (-128 to 60, firmware range)."""
+        value = _require_int("level", level, *LOW_LIGHT_BRIGHTNESS_RANGE)
+        await self.update_settings({LOW_LIGHT_BRIGHTNESS_PREFERENCE_KEY: value}, timeout=timeout)
+
+    async def set_temperature_calibration_offset(
+        self,
+        offset: float,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the offset added to the temperature reading (-60.0 to 60.0).
+
+        Sent as a float, in the camera's configured temperature unit
+        (unverified: the firmware does not say which unit applies).
+        """
+        value = _require_number("offset", offset, *TEMPERATURE_CALIBRATION_RANGE)
+        await self.update_settings({TEMPERATURE_CALIBRATION_PREFERENCE_KEY: float(value)}, timeout=timeout)
+
+    async def set_moment_length(
+        self,
+        seconds: int,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the length of saved moments, 10-60 seconds (firmware range).
+
+        The app only offers 10, 20 and 30, but the firmware accepts the full
+        range.
+        """
+        value = _require_int("seconds", seconds, *MOMENT_LENGTH_RANGE)
+        await self.update_settings({MOMENT_LENGTH_PREFERENCE_KEY: value}, timeout=timeout)
+
+    async def set_active_detection_profile(
+        self,
+        profile: DetectionProfile,
+        *,
+        allow_empty: bool = False,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Switch the anomaly-detection profile in force (``primary``/``care``).
+
+        Settings are read first. A profile whose ``motion`` and ``audio``
+        lists are both empty would silently **disable all motion and sound
+        alerts** (the ``care`` profile ships empty), so switching to one
+        raises :class:`ValueError` unless ``allow_empty=True``. Switching to
+        a profile with fewer rules than the active one logs a warning.
+
+        Only ``active_config`` is sent; ``update-settings`` deep-merges
+        nested objects (verified on firmware 2.8.0), so the profiles
+        themselves are left untouched.
+        """
+        _require_choice("profile", profile, DETECTION_PROFILES)
+        _require_bool("allow_empty", allow_empty)
+        configs = await self._read_anomaly_configs(timeout=timeout)
+        target_count = _count_anomaly_rules(configs.get(profile))
+        if target_count == 0 and not allow_empty:
+            raise ValueError(
+                f"detection profile {profile!r} has no motion or audio rules; switching to it "
+                "would disable motion and sound alerts. Pass allow_empty=True to do it anyway."
+            )
+        current = configs.get(ANOMALY_ACTIVE_CONFIG_KEY)
+        current_count = _count_anomaly_rules(configs.get(current)) if isinstance(current, str) else 0
+        if target_count < current_count:
+            _LOGGER.warning(
+                "Harbor: camera %s switching detection profile %r (%d rules) to %r (%d rules)",
+                self.config.serial,
+                current,
+                current_count,
+                profile,
+                target_count,
+            )
+        await self.update_settings(
+            {ANOMALY_CONFIGS_PREFERENCE_KEY: {ANOMALY_ACTIVE_CONFIG_KEY: profile}},
+            timeout=timeout,
+        )
+
+    async def set_motion_sensitivity(
+        self,
+        level: MotionSensitivity,
+        *,
+        profile: DetectionProfile | None = None,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set ``motion_level`` on a profile's motion rule.
+
+        ``profile=None`` (default) targets the currently **active** profile,
+        the one state reports thresholds from. Arrays are replaced wholesale
+        by ``update-settings`` (verified), so the rule list is read with
+        ``get-settings``, modified, and sent back whole. Only the **first**
+        rule with ``strategy == "motion_level"`` is changed; every other
+        entry, including non-object ones, is sent back exactly as read. If
+        the profile has no such rule, one is appended:
+        ``{"strategy": "motion_level", "motion_level": level}``. Note that
+        this enables motion alerts for that profile.
+        """
+        _require_choice("level", level, MOTION_SENSITIVITIES)
+        if profile is not None:
+            _require_choice("profile", profile, DETECTION_PROFILES)
+        configs = await self._read_anomaly_configs(timeout=timeout)
+        target = _resolve_profile(configs, profile)
+        rules = _profile_rules(configs, target, MOTION_RULES_KEY)
+        rule = _first_rule_with_strategy(rules, (MOTION_LEVEL_STRATEGY,))
+        if rule is None:
+            rules.append({"strategy": MOTION_LEVEL_STRATEGY, "motion_level": level})
+        else:
+            rule["motion_level"] = level
+        await self._write_anomaly_rules(target, MOTION_RULES_KEY, rules, timeout=timeout)
+
+    async def set_sound_threshold(
+        self,
+        volume_decibels: float,
+        duration_seconds: int | None = None,
+        *,
+        profile: DetectionProfile | None = None,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the loudness (and optionally duration) that triggers a sound alert.
+
+        ``volume_decibels`` is in **dBFS** (decibels relative to full scale):
+        0 is the loudest the microphone can record, so useful values are
+        negative (observed ``-50``; a lower number is more sensitive). It
+        must be within -100..0. ``duration_seconds`` must be 1-60. The
+        firmware schema ties the strategy to the duration, and this mirrors
+        it:
+
+        * ``duration_seconds`` given: strategy ``"volume_and_duration"``
+          with ``duration_seconds``.
+        * ``duration_seconds=None``: strategy ``"volume"`` and
+          ``duration_seconds`` removed (the firmware forbids it there).
+
+        ``profile=None`` targets the active profile. Read-modify-write like
+        :meth:`set_motion_sensitivity`: only the **first** audio rule whose
+        strategy is ``volume_and_duration`` or ``volume`` is rewritten (its
+        other keys kept); everything else is sent back as read. If there is
+        no sound rule, one is appended, which enables sound alerts for that
+        profile.
+        """
+        volume = _require_number("volume_decibels", volume_decibels, *SOUND_VOLUME_RANGE)
+        duration = (
+            None
+            if duration_seconds is None
+            else _require_int("duration_seconds", duration_seconds, *SOUND_DURATION_RANGE)
+        )
+        if profile is not None:
+            _require_choice("profile", profile, DETECTION_PROFILES)
+        configs = await self._read_anomaly_configs(timeout=timeout)
+        target = _resolve_profile(configs, profile)
+        rules = _profile_rules(configs, target, AUDIO_RULES_KEY)
+        rule = _first_rule_with_strategy(rules, SOUND_STRATEGIES)
+        if rule is None:
+            rule = {}
+            rules.append(rule)
+        _apply_sound_threshold(rule, volume, duration)
+        await self._write_anomaly_rules(target, AUDIO_RULES_KEY, rules, timeout=timeout)
+
+    async def _read_anomaly_configs(self, *, timeout: float) -> dict[str, Any]:
+        """Return a deep copy of ``preference_anomaly_configs`` from fresh settings."""
+        event = await self.get_settings(timeout=timeout)
+        if event.settings is None:
+            raise HarborCommandError(GET_SETTINGS_COMMAND, event.model_dump(by_alias=True))
+        return copy.deepcopy(event.settings.preference_anomaly_configs)
+
+    async def _write_anomaly_rules(
+        self,
+        profile: str,
+        rules_key: str,
+        rules: list[Any],
+        *,
+        timeout: float,
+    ) -> None:
+        """Send one profile's full rule list; sibling keys rely on deep merge."""
+        await self.update_settings(
+            {ANOMALY_CONFIGS_PREFERENCE_KEY: {profile: {rules_key: rules}}},
+            timeout=timeout,
+        )
+
+    async def silence_alerts_until(
+        self,
+        until: datetime | None,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Silence alerts until ``until``; ``None`` clears the silence.
+
+        ``until`` must be timezone-aware, in the future, and at most 24 hours
+        ahead (``now < until <= now + 24h``), else :class:`ValueError`. The
+        firmware types the field as a nullable number and stores exactly
+        what is sent. Whether it reads that as epoch seconds or milliseconds
+        is **unverified**; integer epoch seconds are sent (see
+        :func:`_serialize_silence_until`, the single place to change it).
+        Read values back with :func:`decode_silence_until`.
+        """
+        if until is not None:
+            _require_aware("until", until)
+            now = datetime.now(UTC)
+            if not now < until <= now + MAX_SILENCE_DURATION:
+                raise ValueError(f"until must be in the future and at most 24 hours ahead, got {until.isoformat()}")
+        await self.update_settings(
+            {SILENCE_ALERTING_UNTIL_PREFERENCE_KEY: _serialize_silence_until(until)},
+            timeout=timeout,
+        )
+
+    async def set_alert_throttle(
+        self,
+        seconds: int,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the minimum gap between repeated anomaly alerts, 30-1800 s (firmware range)."""
+        value = _require_int("seconds", seconds, *ALERT_THROTTLE_RANGE)
+        await self.update_settings({ALERT_THROTTLE_PREFERENCE_KEY: value}, timeout=timeout)
+
+    async def set_no_alert_windows(
+        self,
+        windows: list[AlertWindow],
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Replace the daily no-alert windows with ``windows``.
+
+        The list is sent whole (arrays are assumed not to merge); pass an
+        empty list to clear. Times are ``"HH:MM"`` strings (firmware defaults
+        are ``"22:00"``/``"07:00"``, so windows may cross midnight).
+        """
+        if not isinstance(windows, list) or not all(isinstance(w, AlertWindow) for w in windows):
+            raise ValueError("windows must be a list of AlertWindow")
+        await self.update_settings(
+            {NO_ALERT_WINDOWS_PREFERENCE_KEY: [w.model_dump() for w in windows]},
+            timeout=timeout,
+        )
+
+    async def save_moment(
+        self,
+        start: datetime,
+        end: datetime,
+        name: str | None = None,
+        *,
+        client: str | None = None,
+        triggered_by: str | None = None,
+        user_id: str | None = None,
+        timeout: float = LONG_COMMAND_TIMEOUT,
+    ) -> Any:
+        """Save a recorded clip covering ``start``..``end``.
+
+        Both must be timezone-aware and ``end`` must be after ``start`` at
+        whole-second resolution. They are sent as UTC ``"yyyy-MM-dd
+        HH:mm:ss"`` strings, the format the app uses (see
+        :func:`_moment_timestamp`). ``name`` is sent as ``momentName`` only
+        when given. ``user_id``, when given, is sent as ``userId`` and makes
+        ``triggeredBy`` default to ``"users/<user_id>"``, as the app does.
+        The raw response is returned; a non-``OK`` ``status`` raises
+        :class:`HarborCommandError`. Settings are not refreshed.
+
+        .. warning::
+           Experimental. On firmware 2.8.1 (app 2.8.1-rc1) this always
+           answered ``INTERNAL_FAILURE`` after 16-26 s, with the app's exact
+           payload format and with or without ``userId``. The first attempt
+           coincided with a restart of the camera application (a live viewer
+           dropped and rejoined). Do not expose it as a user-facing control
+           until the failure is understood; hence the 45 s default timeout.
+        """
+        start_ts = _moment_timestamp("start", start)
+        end_ts = _moment_timestamp("end", end)
+        # The fixed-width format sorts lexically in time order.
+        if end_ts <= start_ts:
+            raise ValueError("end must be after start")
+        if user_id is not None:
+            if not isinstance(user_id, str) or not user_id.strip():
+                raise ValueError(f"user_id must be a non-empty string, got {user_id!r}")
+            triggered_by = triggered_by or f"users/{user_id}"
+        payload: dict[str, Any] = {
+            "start": start_ts,
+            "end": end_ts,
+            **self._command_identity(client=client, triggered_by=triggered_by),
+        }
+        if user_id is not None:
+            payload["userId"] = user_id
+        if name is not None:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(f"name must be a non-empty string, got {name!r}")
+            payload["momentName"] = name
+        return await self._request_camera_control(SAVE_MOMENT_COMMAND, payload, timeout=timeout)
+
+    async def set_stream_resolution(
+        self,
+        resolution: StreamResolution,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the stream resolution, e.g. ``"1728x1080"``.
+
+        Changing it **restarts the video stream**, so live viewers will drop
+        briefly. Other ``preference_stream_config`` keys are kept by deep merge.
+        """
+        _require_choice("resolution", resolution, STREAM_RESOLUTIONS)
+        await self.update_settings(
+            {STREAM_CONFIG_PREFERENCE_KEY: {"resolution": resolution}},
+            timeout=timeout,
+        )
+
+    async def set_whip_endpoint(
+        self,
+        url: str | None,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Set the external WHIP endpoint the camera publishes its stream to.
+
+        .. warning::
+           This **redirects the nursery camera's live video to an arbitrary
+           host**. Anyone controlling ``url`` receives the stream.
+           Integrations should not expose this as a casual entity (e.g. a
+           text field on a dashboard); gate it behind explicit,
+           admin-level configuration.
+
+        ``url`` must be an ``http``/``https`` URL with a host. ``None`` or
+        ``""`` clears it, written as ``null`` (the firmware default; the
+        field is nullable).
+        """
+        value = None if url is None or url == "" else _require_http_url("url", url)
+        await self.update_settings(
+            {STREAM_CONFIG_PREFERENCE_KEY: {WHIP_ENDPOINT_KEY: value}},
+            timeout=timeout,
+        )
+
+    async def run_sleep_insights(
+        self,
+        *,
+        client: str | None = None,
+        triggered_by: str | None = None,
+        timeout: float = LONG_COMMAND_TIMEOUT,
+    ) -> Any:
+        """Trigger a sleep-insights run and return the camera's raw response.
+
+        The payload carries no arguments, only ``seq``/``client``/
+        ``triggeredBy``. Firmware 2.8.0 answered after ~16 s with
+        ``{"message": "Sleep insights triggered", "status": "OK"}``, hence
+        the 45 s default timeout. An explicit error (``error``/``errors``/
+        non-``OK`` ``status``) raises :class:`HarborCommandError`.
+
+        .. warning::
+           While this ran the camera appeared to stall briefly (a live viewer
+           dropped and rejoined). Avoid calling it casually or repeatedly.
+        """
+        return await self._request_camera_control(
+            RUN_SLEEP_INSIGHTS_COMMAND,
+            self._command_identity(client=client, triggered_by=triggered_by),
+            timeout=timeout,
+        )
+
+    async def set_wake_words(
+        self,
+        enabled: bool,
+        phrases: list[str] | None = None,
+        *,
+        timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    ) -> None:
+        """Enable or disable wake words, optionally replacing the phrases.
+
+        ``phrases=None`` omits the key, so the camera keeps its current list
+        (object deep merge, verified). A list replaces the whole list; each
+        phrase must be a non-empty string and is stripped.
+        """
+        wake_words: dict[str, Any] = {"enabled": _require_bool("enabled", enabled)}
+        if phrases is not None:
+            if not isinstance(phrases, list):
+                raise ValueError(f"phrases must be a list of strings, got {phrases!r}")
+            cleaned: list[str] = []
+            for phrase in phrases:
+                if not isinstance(phrase, str) or not phrase.strip():
+                    raise ValueError(f"each phrase must be a non-empty string, got {phrase!r}")
+                cleaned.append(phrase.strip())
+            wake_words["phrases"] = cleaned
+        await self.update_settings({AI_PREFERENCE_KEY: {WAKE_WORDS_KEY: wake_words}}, timeout=timeout)
+
+    def _command_identity(
+        self,
+        *,
+        client: str | None = None,
+        triggered_by: str | None = None,
+    ) -> dict[str, str]:
+        """Return the ``client``/``triggeredBy`` fields the app attaches to commands."""
+        return {
+            "client": client or self.client_id or f"harbor-client-{self.config.serial}",
+            "triggeredBy": triggered_by or "harbor-python",
+        }
 
     async def update_settings(
         self,
@@ -613,6 +1117,13 @@ class HarborMQTTClient:
                 self.config.serial,
                 exc_info=True,
             )
+        except Exception:
+            _LOGGER.warning(
+                "Harbor: settings refresh after successful command %s failed for camera %s",
+                command,
+                self.config.serial,
+                exc_info=True,
+            )
 
     def __del__(self) -> None:
         if self._stop_event and not self._stop_event.is_set():
@@ -645,3 +1156,156 @@ def _require_bool(name: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be a bool, got {value!r}")
     return value
+
+
+def _require_int(name: str, value: Any, minimum: int | None = None, maximum: int | None = None) -> int:
+    """Return ``value`` as an int, rejecting bools, non-integers and out-of-range values.
+
+    Integral floats such as ``50.0`` are accepted (Home Assistant number
+    entities pass floats); ``50.5``, NaN and infinities are not.
+    """
+    result: int
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        result = int(value)
+    else:
+        raise ValueError(f"{name} must be an int, got {value!r}")
+    if (minimum is not None and result < minimum) or (maximum is not None and result > maximum):
+        raise ValueError(f"{name} must be in range [{minimum}, {maximum}], got {value!r}")
+    return result
+
+
+def _require_number(
+    name: str,
+    value: Any,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float | int:
+    """Reject non-numbers (including bools), non-finite values and out-of-range ones."""
+    result: float | int
+    if isinstance(value, bool) or not isinstance(value, int | float) or not _is_finite_number(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    result = value
+    if (minimum is not None and result < minimum) or (maximum is not None and result > maximum):
+        raise ValueError(f"{name} must be in range [{minimum}, {maximum}], got {value!r}")
+    return result
+
+
+def _resolve_profile(configs: dict[str, Any], profile: str | None) -> str:
+    """Return ``profile``, or the active profile when it is ``None``.
+
+    Falls back to ``"primary"`` (the firmware default) if the camera
+    reports no usable ``active_config``.
+    """
+    if profile is not None:
+        return profile
+    active = configs.get(ANOMALY_ACTIVE_CONFIG_KEY)
+    return active if isinstance(active, str) and active else DETECTION_PROFILES[0]
+
+
+def _profile_rules(configs: dict[str, Any], profile: str, rules_key: str) -> list[Any]:
+    """Return one profile's rule list from (already copied) configs, or ``[]``."""
+    profile_config = configs.get(profile)
+    rules = profile_config.get(rules_key) if isinstance(profile_config, dict) else None
+    return rules if isinstance(rules, list) else []
+
+
+def _first_rule_with_strategy(rules: list[Any], strategies: tuple[str, ...]) -> dict[str, Any] | None:
+    """Return the first object rule whose ``strategy`` is one of ``strategies``."""
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("strategy") in strategies:
+            return rule
+    return None
+
+
+def _count_anomaly_rules(profile_config: Any) -> int:
+    """Count a profile's motion plus audio rules (0 for a missing profile)."""
+    if not isinstance(profile_config, dict):
+        return 0
+    return sum(
+        len(rules) for key in (MOTION_RULES_KEY, AUDIO_RULES_KEY) if isinstance(rules := profile_config.get(key), list)
+    )
+
+
+def _apply_sound_threshold(rule: dict[str, Any], volume: float | int, duration: int | None) -> None:
+    """Rewrite an audio rule in place to satisfy the firmware's strategy schema."""
+    rule["volume_decibels"] = volume
+    if duration is None:
+        rule["strategy"] = VOLUME_STRATEGY
+        rule.pop("duration_seconds", None)
+    else:
+        rule["strategy"] = VOLUME_AND_DURATION_STRATEGY
+        rule["duration_seconds"] = duration
+
+
+def _require_http_url(name: str, value: Any) -> str:
+    """Reject anything but an absolute http(s) URL with a host."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {value!r}")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{name} must be an http:// or https:// URL, got {value!r}")
+    return value
+
+
+def _require_aware(name: str, value: Any) -> datetime:
+    """Reject naive datetimes, whose instant depends on the host's timezone."""
+    if not isinstance(value, datetime):
+        raise ValueError(f"{name} must be a datetime, got {value!r}")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return value
+
+
+def _serialize_silence_until(until: datetime | None) -> int | None:
+    """Encode ``preference_silence_alerting_until`` for the wire.
+
+    The firmware types it as a nullable number; ``None`` clears it. The
+    device stores exactly the number sent (verified), but how it interprets
+    it is UNVERIFIED: integer epoch **seconds** are sent (it may turn out to
+    be milliseconds). Change this one function if the device disagrees;
+    :func:`decode_silence_until` reads either back.
+    """
+    if until is None:
+        return None
+    return int(_require_aware("until", until).timestamp())
+
+
+def _moment_timestamp(name: str, value: datetime) -> str:
+    """Encode a ``save-moment`` ``start``/``end`` for the wire.
+
+    The app formats these with ``yyyy-MM-dd HH:mm:ss`` in UTC, e.g.
+    ``"2026-11-29 22:00:00"``; sub-second precision is dropped.
+    """
+    return _require_aware(name, value).astimezone(UTC).strftime(MOMENT_TIMESTAMP_FORMAT)
+
+
+def _is_finite_number(value: int | float) -> bool:
+    """Return whether ``value`` is finite, treating ints too large for a float as non-finite."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def decode_silence_until(value: Any) -> datetime | None:
+    """Decode a device ``preference_silence_alerting_until`` value.
+
+    Returns an aware UTC :class:`~datetime.datetime`, or ``None`` when alerts
+    are not silenced: ``None``, a value ``<= 0``, or anything that is not a
+    finite number. Values above ``1e11`` are treated as epoch milliseconds,
+    smaller ones as epoch seconds, since the unit the firmware uses is
+    unverified (see :func:`_serialize_silence_until`).
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float) or not _is_finite_number(value):
+        return None
+    if value <= 0:
+        return None
+    seconds = value / 1000 if value > _EPOCH_MS_THRESHOLD else value
+    try:
+        return datetime.fromtimestamp(seconds, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None

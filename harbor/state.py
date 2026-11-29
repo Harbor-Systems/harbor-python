@@ -39,6 +39,16 @@ class HarborEventState:
     friendly_name: str
     last_seen: datetime | None = None
     last_payload: Any = None
+    #: Snapshot image and clip names from the latest detection payload. The
+    #: way to fetch them is unknown; they are kept verbatim.
+    thumbnail: str | None = None
+    filename: str | None = None
+    #: Raw ``level`` field (``"medium"`` for motion, ``"-36.4dB"`` for noise).
+    level: str | None = None
+    #: Measured volume in dB for sound detections, when the payload has one.
+    volume_decibels: float | None = None
+    #: Classifier label for ``audio_classification`` detections (e.g. ``"cry"``).
+    classification: str | None = None
 
 
 @dataclass(slots=True)
@@ -54,3 +64,13 @@ class HarborDeviceState:
     values: dict[str, Any] = field(default_factory=dict)
     viewers: dict[str, HarborViewer] = field(default_factory=dict)
     events: dict[str, HarborEventState] = field(default_factory=dict)
+    #: Device preferences as last reported. Full snapshots (``get-settings``,
+    #: ``events/settings``, the ``settings`` of ``events/up``) replace this;
+    #: partial ``update-settings`` / ``settings-updated`` echoes are
+    #: deep-merged in (nested objects merge; lists and scalars replace), as the
+    #: device does. Rejected (non-``OK``) echoes are not applied. Contents are
+    #: copies of the payloads, never shared with them.
+    settings: dict[str, Any] = field(default_factory=dict)
+    #: Latest ``sleep-insights`` payload (schema unknown) and when it was made.
+    sleep_insights: dict[str, Any] | None = None
+    sleep_insights_updated: datetime | None = None

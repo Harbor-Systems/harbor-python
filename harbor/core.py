@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .config import HarborCameraConfig
@@ -44,10 +45,22 @@ class Harbor:
             topics=topics,
             message_handler=self.handle_message,
             client_id=f"harbor-client-{config.serial}",
+            on_connection_change=self._connection_change_handler(config.serial),
             initial_commands=DEFAULT_INITIAL_COMMANDS,
         )
         self._clients[config.serial] = client
         _LOGGER.info("Added MQTT client for camera: %s", config.serial)
+
+    def _connection_change_handler(self, serial: str) -> Callable[[bool], Awaitable[None]]:
+        """Build an ``on_connection_change`` callback that forwards to the camera device."""
+
+        async def _on_connection_change(connected: bool) -> None:
+            device = self._devices.get(serial)
+            handler = getattr(device, "async_handle_connection_change", None)
+            if handler is not None:
+                await handler(connected)
+
+        return _on_connection_change
 
     async def start(self) -> None:
         """Start all MQTT clients."""

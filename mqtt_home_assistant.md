@@ -283,6 +283,10 @@ own, so an entity whose state is derived from the runtime bool will not match
 the command that set it.
 
 ### `set-night-mode-ir-brightness`
+> ⚠️ **Do not use (firmware 2.8.1).** Every time this command was sent, the camera
+> application restarted about 22 s later (3 of 3 attempts), dropping all live viewers.
+> harbor-python intentionally has no setter for it.
+
 Set IR LED brightness for night mode. Value is range-checked on the device.
 ```json
 { "ir_brightness": 50 }
@@ -382,7 +386,7 @@ value the camera already held, so each probe was a no-op.
 | `ping` | ✅ `OK` |
 | `get-settings` | ✅ `OK` |
 | `update-settings` | ✅ `OK` — echoes the applied subset |
-| `set-night-mode-ir-brightness` | ✅ `OK` — `"Night mode IR brightness updated successfully"` |
+| `set-night-mode-ir-brightness` | ⚠️ `OK`, but on 2.8.1 the camera app restarted ~22 s later every time — do not use |
 | `update-operating-mode` | ✅ `OK` |
 | `set-scheduled-reboot` | ✅ `OK` |
 | `list-viewers` | ✅ `OK` |

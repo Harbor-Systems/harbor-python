@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import copy
+import logging
+import re
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class HarborMQTTPayload(BaseModel):
@@ -55,26 +60,32 @@ class Settings(HarborMQTTPayload):
     log_level: str | None = None
     preference_ai: dict[str, Any] = Field(default_factory=dict)
     preference_anomaly_configs: dict[str, Any] = Field(default_factory=dict)
-    preference_anomaly_throttle_duration_seconds: int | None = None
+    #: Firmware type ``number``: an integral float must still parse.
+    preference_anomaly_throttle_duration_seconds: int | float | None = None
     preference_auto_pinning: bool | None = None
     preference_connection_band: str | None = None
     preference_connection_bssid: str | None = None
     preference_display_name: str | None = None
-    preference_moment_length: int | None = None
+    #: Firmware type ``number``: an integral float must still parse.
+    preference_moment_length: int | float | None = None
     preference_no_alert_windows: list[Any] = Field(default_factory=list)
     preference_operating_mode: str | None = None
     preference_scheduled_reboot: str | None = None
-    preference_silence_alerting_until: str | None = None
+    #: Nullable number per the firmware schema (epoch timestamp; seconds vs
+    #: milliseconds unverified). Typed as a number so a set value still parses.
+    preference_silence_alerting_until: int | float | None = None
     preference_stream_config: dict[str, Any] = Field(default_factory=dict)
     preference_stream_paused: bool | None = None
     preference_temperature_calibration_offset: float | None = None
     preference_temperature_scale: str | None = None
-    preference_video_brightness_low_light: int | None = None
+    #: Firmware type ``number``: an integral float must still parse.
+    preference_video_brightness_low_light: int | float | None = None
     preference_video_clock_display_tz_abbrev: str | None = None
     preference_video_clock_display_tz_offset: int | None = None
     preference_video_flip: bool | None = None
     preference_video_has_clock_display: bool | None = None
-    preference_video_ir_brightness: int | None = None
+    #: Firmware type ``number``: an integral float must still parse.
+    preference_video_ir_brightness: int | float | None = None
     #: Night-mode *preference*: one of ``"auto"``, ``"on"`` or ``"off"``
     #: (default ``"auto"``). This is what ``update-settings`` writes.
     preference_video_night_mode: str | None = None
@@ -207,3 +218,134 @@ class NoiseDetectedEvent(HarborMQTTPayload):
     thumbnail: str | None = None
     timestamp: str | None = None
     user_offset: str | None = None
+
+
+class AudioClassificationEvent(HarborMQTTPayload):
+    """Payload for an ``audio-classification`` event (cry detection).
+
+    Captured from a live camera (firmware 2.8.1) when the on-device audio
+    classifier recognised crying::
+
+        {"active_config": "primary", "classification": "cry", "labels": ["cry"],
+         "anomaly": {"level": "-23.02dB", "threshold": "-50.0dB", "duration": "1s", ...},
+         "duration": "30.000000s", "file_duration": "30.000000s",
+         "filename": "audio-class-cry-<ts>.mp4", "thumbnail": "audio-class-cry-<ts>.jpeg",
+         "sensitivity": "0", "timestamp": "2026-11-29T18:51:23.473523622Z"}
+
+    Like the other detections it is an edge trigger with no cleared
+    counterpart. The ``labels`` the classifier listens for come from
+    ``preference_ai.audio_classification.labels``.
+    """
+
+    active_config: str | None = None
+    anomaly: dict[str, Any] | None = None
+    classification: str | None = None
+    duration: str | None = None
+    file_duration: str | None = None
+    filename: str | None = None
+    labels: list[str] | None = None
+    sensitivity: str | None = None
+    thumbnail: str | None = None
+    timestamp: str | None = None
+
+
+#: ``HH:MM`` in 24-hour time, e.g. ``"07:30"`` or ``"22:00"``.
+_HH_MM_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class AlertWindow(HarborMQTTPayload):
+    """One entry of ``preference_no_alert_windows``: a daily no-alert period.
+
+    The firmware schema requires all three of ``enabled`` (bool), ``start``
+    and ``end`` (strings), with defaults ``"22:00"``/``"07:00"``. The firmware
+    does not validate the string format itself; ``"HH:MM"`` 24-hour is
+    enforced here, inferred from those defaults. Whether the times are local
+    is unverified. A window whose ``end`` is earlier than its ``start``
+    crosses midnight and is accepted.
+
+    Unknown keys are refused (``extra="forbid"``): the firmware schema lists
+    exactly these three, so a typo such as ``"stop"`` is an error rather than
+    a silently ignored key. ``start == end`` is refused as ambiguous (empty
+    or all-day).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Strict so ``1``/``"true"`` are refused rather than coerced; the
+    #: firmware types booleans strictly.
+    enabled: bool = Field(strict=True)
+    start: str
+    end: str
+
+    @field_validator("start", "end")
+    @classmethod
+    def _validate_hh_mm(cls, value: str) -> str:
+        if not _HH_MM_PATTERN.match(value):
+            raise ValueError(f"must be 24-hour 'HH:MM', got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_non_empty(self) -> AlertWindow:
+        if self.start == self.end:
+            raise ValueError(f"start and end must differ, got {self.start!r} for both")
+        return self
+
+
+#: Top-level :class:`SettingsEvent` fields whose values are nested models; a
+#: bad value inside them is dropped one level down rather than wholesale.
+_NESTED_SETTINGS_FIELDS = ("settings", "state")
+#: Upper bound on drop-and-retry rounds, so a pathological payload terminates.
+_MAX_LENIENT_RETRIES = 32
+
+
+def validate_settings_event(payload: Any) -> SettingsEvent:
+    """Validate a settings payload, dropping fields of an unexpected type.
+
+    Firmware updates can change a field's type; one mistyped field must not
+    make the whole payload unreadable. Each field named by a
+    :class:`~pydantic.ValidationError` is removed (inside ``settings`` or
+    ``state`` when the error is there) and validation is retried. Dropped
+    fields are logged as warnings and read back as their defaults.
+
+    Raises :class:`~pydantic.ValidationError` only if ``payload`` cannot be
+    repaired this way, e.g. it is not an object at all.
+    """
+    try:
+        return SettingsEvent.model_validate(payload)
+    except ValidationError as err:
+        if not isinstance(payload, dict):
+            raise
+        last_error = err
+
+    data = copy.deepcopy(payload)
+    for _ in range(_MAX_LENIENT_RETRIES):
+        dropped = False
+        for error in last_error.errors():
+            dropped |= _drop_error_location(data, error["loc"])
+        if not dropped:
+            break
+        try:
+            return SettingsEvent.model_validate(data)
+        except ValidationError as err:
+            last_error = err
+    raise last_error
+
+
+def _drop_error_location(data: dict[str, Any], loc: tuple[int | str, ...]) -> bool:
+    """Remove the field a validation error points at; return whether one was removed."""
+    if not loc:
+        return False
+    container: Any = data
+    key: int | str = loc[0]
+    if isinstance(key, str) and key in _NESTED_SETTINGS_FIELDS and len(loc) > 1 and isinstance(data.get(key), dict):
+        container = data[key]
+        key = loc[1]
+    if not isinstance(container, dict) or key not in container:
+        return False
+    _LOGGER.warning(
+        "Harbor: dropping settings field %s with unexpected value %r",
+        f"{loc[0]}.{key}" if container is not data else key,
+        container[key],
+    )
+    del container[key]
+    return True

@@ -141,7 +141,7 @@ class HarborDevice(ABC):
             case HeartbeatUpdate(payload=payload):
                 self._apply_heartbeat(payload)
             case SettingsUpdate(payload=payload):
-                self._apply_settings(payload)
+                self._apply_settings(payload, trust_temperature=not event.topic.endswith("/events/settings"))
 
     def _update_shared_metadata(self, event: HarborEvent) -> None:
         """Update metadata shared across Harbor event types."""
@@ -165,13 +165,19 @@ class HarborDevice(ABC):
         )
         self._set_state_value("ntc_temperature", payload.ntc_temperature)
 
-    def _apply_settings(self, payload: HarborSettingsPayload) -> None:
-        """Apply a settings payload."""
+    def _apply_settings(self, payload: HarborSettingsPayload, *, trust_temperature: bool = True) -> None:
+        """Apply a settings payload.
+
+        ``events/settings`` broadcasts carry a placeholder ``state.temperature``
+        of ``0.0`` (verified on firmware 2.8.1), so their temperature is ignored;
+        heartbeats and ``get-settings`` replies report the real value.
+        """
         if payload.state is None:
             return
 
         self._set_state_value("wifi_strength", payload.state.network_bars)
-        self._set_state_value("temperature", payload.state.temperature)
+        if trust_temperature:
+            self._set_state_value("temperature", payload.state.temperature)
 
     def _set_state_value(self, key: str, value: Any) -> None:
         """Set a state value when the payload exposed a concrete value."""

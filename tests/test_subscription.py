@@ -279,11 +279,11 @@ async def test_local_livekit_heartbeat_does_not_store_monitor_connected_state() 
 
 
 async def test_default_camera_events_match_firmware_topics() -> None:
-    """Only the two detections the firmware actually publishes should be seeded."""
+    """Only the three detections the firmware actually publishes should be seeded."""
 
     camera = _create_camera()
 
-    assert set(camera.state.events) == {"motion_detection", "noise_detection"}
+    assert set(camera.state.events) == {"motion_detection", "noise_detection", "audio_classification"}
 
 
 async def test_detection_events_record_last_seen_without_holding_state() -> None:
