@@ -1,0 +1,103 @@
+{
+  "client": null,
+  "errors": [],
+  "isUpdating": false,
+  "seq": "0de341907d0343f3b2c4d87b6eeeadf4",
+  "settings": {
+    "log_level": "debug",
+    "preference_ai": {
+      "audio_classification": {
+        "enabled": true,
+        "labels": [
+          {
+            "label": "cry"
+          }
+        ]
+      },
+      "sleep_insights": {
+        "condition": "a baby or young child is present in the crib, bed or bassinet. Score 0.0 if you only see stuffed animals, blankets, pillows, or toys with no child. A child may be under a blanket or in a sleep sack \u2014 that still counts as present",
+        "enabled": true
+      },
+      "vision_alert": {
+        "enabled": false,
+        "rules": [
+          {
+            "condition": "Camera view obstructed"
+          }
+        ]
+      },
+      "wake_words": {
+        "enabled": false,
+        "phrases": []
+      }
+    },
+    "preference_anomaly_configs": {
+      "active_config": "primary",
+      "care": {
+        "audio": [],
+        "motion": []
+      },
+      "primary": {
+        "audio": [
+          {
+            "duration_seconds": 10,
+            "strategy": "volume_and_duration",
+            "volume_decibels": -50
+          }
+        ],
+        "motion": [
+          {
+            "motion_level": "high",
+            "strategy": "motion_level"
+          }
+        ]
+      }
+    },
+    "preference_anomaly_throttle_duration_seconds": 300,
+    "preference_auto_pinning": true,
+    "preference_connection_band": "auto",
+    "preference_connection_bssid": "",
+    "preference_display_name": "Nursery Camera",
+    "preference_moment_length": 10,
+    "preference_no_alert_windows": [],
+    "preference_operating_mode": "global",
+    "preference_scheduled_reboot": "",
+    "preference_silence_alerting_until": null,
+    "preference_stream_config": {
+      "day_fps": 20,
+      "e2ee_enabled": true,
+      "external_whip_endpoint": "",
+      "frame_size": 50,
+      "max_bitrate": 1500000,
+      "mic_volume": 2.0,
+      "min_bitrate": 700000,
+      "night_fps": 15,
+      "resolution": "1728x1080",
+      "speaker_volume_factor": 3.0,
+      "variable_bitrate_enabled": true
+    },
+    "preference_stream_paused": false,
+    "preference_temperature_calibration_offset": 0.0,
+    "preference_temperature_scale": "F",
+    "preference_video_brightness_low_light": 30,
+    "preference_video_clock_display_tz_abbrev": "EST",
+    "preference_video_clock_display_tz_offset": -5,
+    "preference_video_flip": false,
+    "preference_video_has_clock_display": true,
+    "preference_video_ir_brightness": 18,
+    "preference_video_night_mode": "auto"
+  },
+  "state": {
+    "application_state": 2,
+    "network_bars": 2,
+    "stream_state": 1,
+    "temperature": 73.4816735004651,
+    "video_night_mode": false,
+    "volume_baseline_current": -73.61195675957543,
+    "volume_baseline_reference": -78.25353842170131,
+    "volume_threshold_effective": -45.35841833787413
+  },
+  "status": "OK",
+  "triggeredBy": null,
+  "updated": {}
+}

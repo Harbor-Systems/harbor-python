@@ -161,6 +161,7 @@ Emitted when the live-stream status changes (started/stopped/paused).
 
 ### `cameras/<CAMERA_ID>/events/sleep-insights`
 Emitted when a sleep-insights inference completes.
+Needs a Harbor subscription (see §8).
 
 ### `cameras/<CAMERA_ID>/events/update-event`
 Software-update progress.
@@ -283,6 +284,10 @@ own, so an entity whose state is derived from the runtime bool will not match
 the command that set it.
 
 ### `set-night-mode-ir-brightness`
+> ⚠️ **Do not use (firmware 2.8.1).** Every time this command was sent, the camera
+> application restarted about 22 s later (3 of 3 attempts), dropping all live viewers.
+> harbor-python intentionally has no setter for it.
+
 Set IR LED brightness for night mode. Value is range-checked on the device.
 ```json
 { "ir_brightness": 50 }
@@ -309,7 +314,7 @@ disable. Source: `handlers.cc:1048`.
 - `list-moments` — list saved clips.
 - `save-moment` — save a clip for a time range: `{ "start": <t>, "end": <t> }`.
 - `list-viewers` — list current stream viewers.
-- `run-sleep-insights` — trigger a sleep-insights run. Empty payload.
+- `run-sleep-insights` — trigger a sleep-insights run. Empty payload. Needs a Harbor subscription (see §8).
 
 Sources: `handlers.cc` (`save_moment:131`, and the handler map at `handlers.cc:405-545`).
 
@@ -382,7 +387,7 @@ value the camera already held, so each probe was a no-op.
 | `ping` | ✅ `OK` |
 | `get-settings` | ✅ `OK` |
 | `update-settings` | ✅ `OK` — echoes the applied subset |
-| `set-night-mode-ir-brightness` | ✅ `OK` — `"Night mode IR brightness updated successfully"` |
+| `set-night-mode-ir-brightness` | ⚠️ `OK`, but on 2.8.1 the camera app restarted ~22 s later every time — do not use |
 | `update-operating-mode` | ✅ `OK` |
 | `set-scheduled-reboot` | ✅ `OK` |
 | `list-viewers` | ✅ `OK` |
@@ -393,3 +398,27 @@ value the camera already held, so each probe was a no-op.
 A `RESOURCE_NOT_FOUND` status means the firmware has no handler for that
 command. It is permanent for the build, not transient, so a client should stop
 offering the feature rather than retry.
+
+---
+
+## 8. Subscription-gated features
+
+The AI features under `preference_ai` only work when the account has a Harbor
+subscription:
+
+- **Cry detection**: `preference_ai.audio_classification` and the
+  `events/audio-classification` topic.
+- **Sleep insights**: `preference_ai.sleep_insights`, the `run-sleep-insights`
+  command and the `events/sleep-insights` topic.
+- **Wake words**: `preference_ai.wake_words`.
+
+Without a subscription the camera still accepts these settings and commands and
+replies `OK`, but nothing happens: no events are emitted and wake words are not
+acted on. `get-settings` can show a feature as `enabled: true` either way.
+
+The camera's local MQTT interface has no entitlement field, so a local client
+cannot tell whether the account is subscribed. The Harbor app checks it through
+the cloud API (`GET /subscriptions/status`, which returns `isEntitled` and
+`enrolledCameras`), and that needs the user's Harbor account login. An
+integration should say in its UI that these features need a subscription rather
+than assume they work.
