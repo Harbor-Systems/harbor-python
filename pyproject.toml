@@ -64,12 +64,19 @@ dev = [
 [tool.semantic_release]
 branch = "main"
 version_toml = ["pyproject.toml:project.version"]
-build_command = "pip install uv && uv lock --upgrade-package harbor-python && git add uv.lock && uv build"
+build_command = "(command -v uv >/dev/null || pip install uv) && uv lock --upgrade-package harbor-python && git add uv.lock && uv build"
 changelog_file = 'CHANGELOG.md'
 commit = true
 
 [tool.semantic_release.branches.main]
 match = "main"
+prerelease = false
+
+# CI's "Test Semantic Release" job dry-runs a release from this temporary branch
+# on pull requests. Without a release group for it, semantic-release skips the
+# version and build steps entirely, so the check passes without testing anything.
+[tool.semantic_release.branches.temp-main-branch]
+match = "temp-main-branch"
 prerelease = false
 
 [tool.semantic_release.commit_parser_options]
