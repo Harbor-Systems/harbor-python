@@ -668,7 +668,8 @@ def test_alert_window_validation(data: dict[str, Any]) -> None:
 
 def test_long_commands_default_to_45_seconds() -> None:
     assert LONG_COMMAND_TIMEOUT == 45.0
-    for method in (HarborMQTTClient.save_moment, HarborMQTTClient.run_sleep_insights):
+    methods: tuple[Callable[..., Any], ...] = (HarborMQTTClient.save_moment, HarborMQTTClient.run_sleep_insights)
+    for method in methods:
         assert inspect.signature(method).parameters["timeout"].default == LONG_COMMAND_TIMEOUT
 
 

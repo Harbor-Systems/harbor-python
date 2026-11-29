@@ -715,7 +715,7 @@ def _parse_camera_event(
         return None
 
     if event_key in FIRMWARE_UPDATE_EVENT_KEYS:
-        # The topic name alone is meaningful, so a missing or unparseable
+        # The topic name alone is meaningful, so a missing or unparsable
         # payload still yields the typed event with empty fields.
         update_payload_source = raw_payload if isinstance(raw_payload, Mapping) else {}
         update_payload = _validate_payload(FirmwareUpdateEvent, update_payload_source, topic) or FirmwareUpdateEvent()

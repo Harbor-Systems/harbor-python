@@ -1235,7 +1235,7 @@ def test_number_helpers_reject_overflowing_ints() -> None:
 
     assert decode_silence_until(10**400) is None
     with pytest.raises(ValueError):
-        _require_number("offset", 10**400, (-60.0, 60.0))
+        _require_number("offset", 10**400, -60.0, 60.0)
 
 
 # Real payloads captured from the nursery camera (firmware 2.8.1, 2026-11-29).

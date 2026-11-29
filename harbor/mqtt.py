@@ -758,7 +758,7 @@ class HarborMQTTClient:
     async def set_sound_threshold(
         self,
         volume_decibels: float,
-        duration_seconds: int | None = None,
+        duration_seconds: int | float | None = None,
         *,
         profile: DetectionProfile | None = None,
         timeout: float = DEFAULT_REQUEST_TIMEOUT,
