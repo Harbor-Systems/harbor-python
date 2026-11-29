@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v1.6.1 (2026-11-29)
+
+### Bug Fixes
+
+- Make the semantic-release PR check exercise the real build
+  ([#11](https://github.com/Harbor-Systems/harbor-python/pull/11),
+  [`69d4adc`](https://github.com/Harbor-Systems/harbor-python/commit/69d4adc4f8b4c4a946bd61d89211eaf1a34c2ec2))
+
+- Support metadata 2.5 when publishing
+  ([#9](https://github.com/Harbor-Systems/harbor-python/pull/9),
+  [`57e696a`](https://github.com/Harbor-Systems/harbor-python/commit/57e696ab0b12589218f95810a5fb6607044ad491))
+
+
 ## v1.6.0 (2026-08-25)
 
 ### Features
