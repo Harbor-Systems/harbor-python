@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v1.7.0 (2026-11-29)
+
+### Chores
+
+- Fix lint (codespell, mypy on tests)
+  ([#10](https://github.com/Harbor-Systems/harbor-python/pull/10),
+  [`9d8126c`](https://github.com/Harbor-Systems/harbor-python/commit/9d8126c5f13702dcb221504b5fed4a4a6d4bf708))
+
+### Documentation
+
+- Note that AI features need a Harbor subscription
+  ([#10](https://github.com/Harbor-Systems/harbor-python/pull/10),
+  [`9d8126c`](https://github.com/Harbor-Systems/harbor-python/commit/9d8126c5f13702dcb221504b5fed4a4a6d4bf708))
+
+### Features
+
+- Add camera settings setters, cry detection and richer event parsing
+  ([#10](https://github.com/Harbor-Systems/harbor-python/pull/10),
+  [`9d8126c`](https://github.com/Harbor-Systems/harbor-python/commit/9d8126c5f13702dcb221504b5fed4a4a6d4bf708))
+
+
 ## v1.6.1 (2026-11-29)
 
 ### Bug Fixes
