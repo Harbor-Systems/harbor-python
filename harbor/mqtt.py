@@ -990,6 +990,12 @@ class HarborMQTTClient:
         .. warning::
            While this ran the camera appeared to stall briefly (a live viewer
            dropped and rejoined). Avoid calling it casually or repeatedly.
+
+        .. note::
+           Sleep insights need a Harbor subscription. Without one the camera
+           still accepts the command and replies ``OK``, but no insights are
+           produced. The camera's local MQTT interface does not say whether
+           the account is subscribed, so this library cannot check it.
         """
         return await self._request_camera_control(
             RUN_SLEEP_INSIGHTS_COMMAND,
@@ -1009,6 +1015,12 @@ class HarborMQTTClient:
         ``phrases=None`` omits the key, so the camera keeps its current list
         (object deep merge, verified). A list replaces the whole list; each
         phrase must be a non-empty string and is stripped.
+
+        .. note::
+           Wake words need a Harbor subscription. Without one the camera still
+           accepts the setting and replies ``OK``, but does not act on it. The
+           camera's local MQTT interface does not say whether the account is
+           subscribed, so this library cannot check it.
         """
         wake_words: dict[str, Any] = {"enabled": _require_bool("enabled", enabled)}
         if phrases is not None:

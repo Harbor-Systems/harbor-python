@@ -326,6 +326,10 @@ class AudioClassificationUpdate(CameraEventUpdate):
     ``classification`` is the recognised label (``"cry"`` in the real
     capture). ``level`` and ``volume_decibels`` come from the nested
     ``anomaly`` object that triggered the classifier.
+
+    .. note::
+       Cry detection needs a Harbor subscription. Without one the camera does not
+       emit these events, even when ``preference_ai`` shows the feature enabled.
     """
 
     payload: AudioClassificationEvent
@@ -377,6 +381,10 @@ class SleepInsightsUpdate(CameraEventUpdate):
     mapping. A
     non-object payload is wrapped as ``{"value": payload}``. ``reported_at`` is
     the payload's own ``timestamp`` when it parses, else the receive time.
+
+    .. note::
+       Sleep insights need a Harbor subscription. Without one the camera does not
+       emit these events, even when ``preference_ai`` shows the feature enabled.
     """
 
     payload: dict[str, Any]
