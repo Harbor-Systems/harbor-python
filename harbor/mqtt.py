@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
 import math
+import re
+import ssl
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -13,6 +16,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from aiomqtt import Client, MqttError
+from aiomqtt.exceptions import MqttConnectError
 from pydantic import ValidationError
 
 from .config import HarborCameraConfig
@@ -25,6 +29,7 @@ from .data.mqtt_models import (
 )
 from .exceptions import (
     RESOURCE_NOT_FOUND_STATUS,
+    HarborAuthError,
     HarborCommandError,
     HarborUnsupportedCommandError,
 )
@@ -41,7 +46,17 @@ NightMode = Literal["auto", "on", "off"]
 #: Unit the camera reports temperatures in. Case-sensitive on the wire.
 TemperatureScale = Literal["F", "C"]
 
+MQTT_PORT = 8884
+INITIAL_RECONNECT_DELAY = 2
 DEFAULT_CONNECTION_GRACE_PERIOD = 90.0
+#: Consecutive rejected connection attempts before the client stops
+#: reconnecting. More than one, so a camera that briefly misjudges a valid
+#: certificate (for example, before its clock is set after boot) does not
+#: force a reauthentication.
+AUTH_FAILURE_THRESHOLD = 3
+#: How long the TLS probe waits for the camera to accept or reject the client
+#: certificate. See :func:`_probe_tls_rejection`.
+TLS_PROBE_TIMEOUT = 5.0
 DEFAULT_COMMAND_QOS = 2
 DEFAULT_REQUEST_TIMEOUT = 10.0
 #: ``save-moment`` and ``run-sleep-insights`` were observed to answer after
@@ -150,6 +165,89 @@ AI_PREFERENCE_KEY = "preference_ai"
 WAKE_WORDS_KEY = "wake_words"
 
 
+#: TLS alerts a server sends when it refuses the client certificate. The client
+#: does not verify the camera's certificate, so every alert it receives comes
+#: from the camera.
+_TLS_REJECTION_ALERTS = frozenset(
+    {
+        "ACCESS_DENIED",
+        "BAD_CERTIFICATE",
+        "CERTIFICATE_EXPIRED",
+        "CERTIFICATE_REQUIRED",
+        "CERTIFICATE_REVOKED",
+        "CERTIFICATE_UNKNOWN",
+        "UNKNOWN_CA",
+        "UNSUPPORTED_CERTIFICATE",
+    }
+)
+_TLS_ALERT_PATTERN = re.compile(r"\b(?:SSLV3|TLSV1|TLSV13)_ALERT_([A-Z_]+)")
+
+#: MQTT 5 CONNACK reason codes that refuse the client itself: bad user name or
+#: password, not authorized, banned, bad authentication method. paho maps the
+#: MQTT 3.1.1 return codes 4 and 5 onto the first two.
+_CONNACK_REJECTION_CODES = frozenset({134, 135, 138, 140})
+_CONNACK_V3_REJECTIONS = {4: "Bad user name or password", 5: "Not authorized"}
+
+#: aiomqtt's message when the broker accepted the TLS connection but sent no
+#: CONNACK in time. That is also how a TLS 1.3 certificate rejection looks.
+_CONNACK_TIMEOUT_MESSAGE = "Operation timed out"
+
+
+def _tls_rejection_reason(error: BaseException) -> str | None:
+    """Return the TLS alert name if ``error`` is a client-certificate rejection.
+
+    aiomqtt re-raises TLS failures as a plain :class:`MqttError` carrying only
+    the message, so this matches on the alert name in the text.
+    """
+    match = _TLS_ALERT_PATTERN.search(str(error).upper())
+    if match is None or match.group(1) not in _TLS_REJECTION_ALERTS:
+        return None
+    return match.group(0)
+
+
+def _auth_failure_reason(error: BaseException) -> str | None:
+    """Return why the camera refused this client, or ``None`` for other errors."""
+    if isinstance(error, MqttConnectError):
+        rc = error.rc
+        if isinstance(rc, int):
+            return _CONNACK_V3_REJECTIONS.get(rc)
+        if rc is not None and rc.value in _CONNACK_REJECTION_CODES:
+            return str(rc)
+        return None
+    return _tls_rejection_reason(error)
+
+
+async def _probe_tls_rejection(
+    host: str,
+    port: int,
+    ssl_context: ssl.SSLContext,
+    timeout: float = TLS_PROBE_TIMEOUT,
+) -> str | None:
+    """Open a bare TLS connection to learn whether the camera rejects the certificate.
+
+    With TLS 1.3 the server checks the client certificate after the client has
+    finished its side of the handshake, so the rejection alert arrives on the
+    first read. paho treats that as a lost connection before CONNACK and
+    aiomqtt only reports a timeout. Reading from a bare TLS connection, with no
+    MQTT data sent, surfaces the alert as an :class:`ssl.SSLError`.
+    """
+    writer: asyncio.StreamWriter | None = None
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection(host, port, ssl=ssl_context)
+            await reader.read(1)
+    except ssl.SSLError as err:
+        return _tls_rejection_reason(err)
+    except (OSError, TimeoutError):
+        return None
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), timeout=1)
+    return None
+
+
 class HarborMQTTClient:
     """MQTT connection to one Harbor camera, plus typed command helpers.
 
@@ -179,6 +277,7 @@ class HarborMQTTClient:
         on_connection_change: Callable[[bool], Awaitable[None]] | None = None,
         connection_grace_period: float = DEFAULT_CONNECTION_GRACE_PERIOD,
         initial_commands: list[str] | tuple[str, ...] | None = None,
+        on_auth_failure: Callable[[HarborAuthError], Awaitable[None]] | None = None,
     ) -> None:
         """Initialize the MQTT client.
 
@@ -188,6 +287,14 @@ class HarborMQTTClient:
         TCP flapping never reaches the listener. Set the grace period to 0
         to report every raw transition. ``connected`` always reflects the
         raw transport state.
+
+        ``on_auth_failure`` fires when the camera refuses the client
+        credentials (see :class:`~harbor.exceptions.HarborAuthError`) on
+        ``AUTH_FAILURE_THRESHOLD`` consecutive attempts, or when the
+        certificate material cannot be loaded. The client then stops
+        reconnecting, reports the disconnect without waiting for the grace
+        period, and keeps the error in ``auth_error`` until the next
+        :meth:`start`.
         """
         self.config = config
         self.topics = topics
@@ -197,6 +304,8 @@ class HarborMQTTClient:
         self.on_connection_change = on_connection_change
         self.connection_grace_period = connection_grace_period
         self.initial_commands = tuple(initial_commands or ())
+        self.on_auth_failure = on_auth_failure
+        self.auth_error: HarborAuthError | None = None
         self.connected: bool = False
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -288,8 +397,57 @@ class HarborMQTTClient:
                 future.set_exception(exc)
         self._pending_responses.clear()
 
+    async def _handle_auth_failure(self, reason: str) -> None:
+        """Record a credential rejection, report it, and let the run loop stop."""
+        error = HarborAuthError(self.config.serial, reason)
+        self.auth_error = error
+        _LOGGER.error(
+            "Harbor: camera %s rejected the client credentials (%s); not reconnecting",
+            self.config.serial,
+            reason,
+        )
+        # The connection cannot come back without new credentials, so report
+        # it now rather than after the grace period.
+        self._cancel_disconnect_grace()
+        if self._reported_connected:
+            await self._notify_connection_change(False)
+        if self.on_auth_failure is None:
+            return
+        try:
+            await self.on_auth_failure(error)
+        except Exception:
+            _LOGGER.exception(
+                "Harbor: auth-failure listener raised for camera %s",
+                self.config.serial,
+            )
+
+    async def _connect_failure_reason(self, error: Exception, host: str, ssl_ctx: ssl.SSLContext) -> str | None:
+        """Return why the camera refused a connection attempt, if it did."""
+        reason = _auth_failure_reason(error)
+        if reason is None and isinstance(error, MqttError) and str(error) == _CONNACK_TIMEOUT_MESSAGE:
+            reason = await _probe_tls_rejection(host, MQTT_PORT, ssl_ctx)
+        return reason
+
+    def _log_connection_error(self, error: Exception) -> None:
+        serial = self.config.serial
+        if isinstance(error, TimeoutError):
+            _LOGGER.warning("Harbor: MQTT connection timeout for %s: %s (reconnecting)", serial, error)
+        elif isinstance(error, MqttError):
+            _LOGGER.warning("Harbor: MQTT error for %s: %s (reconnecting)", serial, error)
+            _LOGGER.info("Harbor: MQTT disconnected from camera %s", serial)
+        elif isinstance(error, OSError):
+            _LOGGER.warning("Harbor: MQTT OS error for %s: %s (reconnecting)", serial, error)
+        else:
+            _LOGGER.error(
+                "Harbor: MQTT unexpected error for %s: %s (reconnecting)",
+                serial,
+                error,
+                exc_info=error,
+            )
+
     async def run(self) -> None:
-        reconnect_delay = 2
+        reconnect_delay = INITIAL_RECONNECT_DELAY
+        auth_failures = 0
 
         _LOGGER.info("Harbor: MQTT client starting for camera %s", self.config.serial)
 
@@ -301,33 +459,42 @@ class HarborMQTTClient:
                 try:
                     loop = asyncio.get_running_loop()
                     ssl_ctx = await loop.run_in_executor(None, get_ssl_context, self.config, self.ssl_context_cache)
+                except (OSError, ValueError) as e:
+                    # Missing, unreadable or mismatched certificate material
+                    # (ssl.SSLError is an OSError): retrying cannot fix it.
+                    self._invalidate_ssl_cache()
+                    await self._handle_auth_failure(f"certificate could not be loaded: {e}")
+                    return
                 except Exception as e:
                     _LOGGER.error("Harbor: Failed to create SSL context for camera %s: %s", self.config.serial, e)
                     # Ensure we clear any partial state
                     self._invalidate_ssl_cache()
                     return
 
+                host = get_camera_host(self.config)
+                connected = False
                 try:
-                    host = get_camera_host(self.config)
                     _LOGGER.info(
                         "Harbor: MQTT attempting connection to %s:%s for camera %s",
                         host,
-                        8884,
+                        MQTT_PORT,
                         self.config.serial,
                     )
 
                     async with Client(
                         hostname=host,
-                        port=8884,
+                        port=MQTT_PORT,
                         tls_context=ssl_ctx,
                         timeout=10,
                         identifier=self.client_id,
                     ) as client:
+                        connected = True
+                        auth_failures = 0
                         self._client = client
                         _LOGGER.info(
                             "Harbor: MQTT connected to %s:%s for camera %s",
                             host,
-                            8884,
+                            MQTT_PORT,
                             self.config.serial,
                         )
                         await self._set_connected(True)
@@ -358,36 +525,36 @@ class HarborMQTTClient:
 
                                 await self._handle_message(topic, payload_raw)
 
-                            reconnect_delay = 2
+                            reconnect_delay = INITIAL_RECONNECT_DELAY
                         finally:
                             self._client = None
                             self._fail_pending_responses(ConnectionError("Harbor MQTT client disconnected"))
                             await self._set_connected(False)
 
-                except TimeoutError as e:
-                    _LOGGER.warning("Harbor: MQTT connection timeout for %s: %s (reconnecting)", self.config.serial, e)
-                    # Clear SSL context on timeout as it might be a stale session
-                    self._invalidate_ssl_cache()
-
-                except MqttError as e:
-                    _LOGGER.warning("Harbor: MQTT error for %s: %s (reconnecting)", self.config.serial, e)
-                    _LOGGER.info("Harbor: MQTT disconnected from camera %s", self.config.serial)
-                    # Clear SSL context on MQTT error
-                    self._invalidate_ssl_cache()
-
-                except OSError as e:
-                    _LOGGER.warning("Harbor: MQTT OS error for %s: %s (reconnecting)", self.config.serial, e)
-                    # Critical to clear context here for WinError 10065 cleanup
-                    self._invalidate_ssl_cache()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    _LOGGER.error("Harbor: MQTT unexpected error for %s: %s (reconnecting)", self.config.serial, e)
-                    # Clear context on unexpected errors too
+                    # A stale SSL session can cause any of these, so rebuild
+                    # the context on the next attempt.
                     self._invalidate_ssl_cache()
-                    import traceback
-
-                    _LOGGER.error(traceback.format_exc())
+                    # Only a failure before CONNACK can be a credential
+                    # rejection; anything later is a dropped connection.
+                    reason = None if connected else await self._connect_failure_reason(e, host, ssl_ctx)
+                    if reason is None:
+                        auth_failures = 0
+                        self._log_connection_error(e)
+                    else:
+                        auth_failures += 1
+                        if auth_failures >= AUTH_FAILURE_THRESHOLD:
+                            await self._handle_auth_failure(reason)
+                            return
+                        _LOGGER.warning(
+                            "Harbor: camera %s rejected the client credentials (%s), attempt %s of %s (reconnecting)",
+                            self.config.serial,
+                            reason,
+                            auth_failures,
+                            AUTH_FAILURE_THRESHOLD,
+                        )
 
                 try:
                     _LOGGER.info(
@@ -418,12 +585,15 @@ class HarborMQTTClient:
             return
         _LOGGER.info("Harbor: MQTT client starting for camera %s", self.config.serial)
         self._stop_event.clear()
+        self.auth_error = None
         self._task = asyncio.create_task(self.run())
 
     async def stop(self) -> None:
         _LOGGER.info("Harbor: MQTT client stopping for camera %s", self.config.serial)
         self._stop_event.set()
-        if self._task:
+        # An on_auth_failure listener may call stop() from inside the run
+        # task, which is about to return on its own and cannot await itself.
+        if self._task and self._task is not asyncio.current_task():
             self._task.cancel()
             try:
                 await self._task

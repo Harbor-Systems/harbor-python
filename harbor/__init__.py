@@ -52,7 +52,7 @@ from .events import (
     ViewerLeftUpdate,
     parse_message,
 )
-from .exceptions import HarborCommandError, HarborUnsupportedCommandError
+from .exceptions import HarborAuthError, HarborCommandError, HarborUnsupportedCommandError
 from .mqtt import (
     ALERT_THROTTLE_RANGE,
     CLOCK_DISPLAY_PREFERENCE_KEY,
@@ -98,6 +98,7 @@ __all__ = [
     "SleepInsightsUpdate",
     "Harbor",
     "HarborCameraConfig",
+    "HarborAuthError",
     "HarborCommandError",
     "HarborUnsupportedCommandError",
     "HarborMQTTClient",

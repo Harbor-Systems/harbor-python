@@ -35,6 +35,26 @@ class HarborUnsupportedCommandError(HarborCommandError):
     """
 
 
+class HarborAuthError(Exception):
+    """Raised when the camera refuses this client's credentials.
+
+    The camera rejected the client certificate during the TLS handshake,
+    answered the MQTT CONNECT with "not authorized" or "bad credentials", or
+    the certificate material could not be loaded at all. Reconnecting with the
+    same credentials cannot succeed, so the connection loop stops and the
+    consumer should ask the user for new certificates.
+
+    ``serial`` is the camera serial and ``reason`` a short machine-readable
+    description of what was rejected (for example ``TLSV1_ALERT_UNKNOWN_CA``
+    or ``Not authorized``).
+    """
+
+    def __init__(self, serial: str, reason: str) -> None:
+        self.serial = serial
+        self.reason = reason
+        super().__init__(f"Harbor camera {serial} rejected the client credentials: {reason}")
+
+
 def _parse_status(response: Any) -> str | None:
     """Return the upper-cased status string from a camera response."""
     if not isinstance(response, dict):
